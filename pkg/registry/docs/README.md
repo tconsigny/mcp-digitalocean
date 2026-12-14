@@ -21,9 +21,12 @@ Read-only tools for querying DigitalOcean's public documentation. No authenticat
     - `StartIndex` (number, optional): UTF-8 byte offset to start from (integer from 0 to 10,485,760, default 0). An offset inside a character advances to the next character
 
 - **docs-find-for-service**
-  List documentation pages for a given DigitalOcean service.
+  Browse documentation pages for a DigitalOcean service, grouped by section with canonical URLs and descriptions. Large service indexes are capped to keep responses bounded and include a section summary so you can narrow by section or paginate.
   **Arguments:**
-    - `Service` (string, required): DigitalOcean service name (e.g., `"droplets"`, `"kubernetes"`, `"app platform"`, `"databases"`)
+    - `Service` (string, required): DigitalOcean service name (e.g., `"droplets"`, `"kubernetes"`, `"app platform"`, `"databases"`, `"gpu droplets"`)
+    - `Section` (string, optional): Section name or keyword to filter by (e.g., `"How-Tos"`, `"Getting Started"`, `"Support"`, `"PostgreSQL"`, `"VPC"`)
+    - `Limit` (number, default: 30): Maximum number of pages to return (1 to 50)
+    - `Offset` (number, default: 0): Zero-based number of matching pages to skip for pagination
 
 - **docs-get-quickstart**
   Get the quickstart or getting-started guide for a service.
@@ -51,7 +54,7 @@ Read-only tools for querying DigitalOcean's public documentation. No authenticat
 - Ranking is keyword-based: query terms are lowercased, stripped of punctuation and stop words, and matched against the tokens of the title, description, product, and URL path: a term matches a token exactly, by light stem (`configuration`/`configure`), or as a prefix of at least four characters (`postgres`/`postgresql`), never as an arbitrary substring (`spaces` does not match `namespace`). Fields are tokenized once when the index loads, so a query costs about 10 ms over 4,600 pages. Title matches receive more weight than description and URL matches, pages matching every term receive an additive boost, and terms that match very few pages (such as an error code) weigh double so they are not drowned out by common product words. Results are then scaled by page kind and query intent: generated reference pages (doctl, SDKs, Terraform, Ansible, API, permissions) rank below guides unless the query names an interface, support articles rank below guides unless the query describes an error, hub pages rank below the guides under them, task queries prefer how-to pages, cost queries prefer pricing pages, and pages whose title and final URL segment are fully explained by the query rank above pages with extra words. A short list of everyday synonyms (remove/delete, cost/pricing, cross-origin/CORS) lets one word match another. Page bodies are not used for ranking; see `corpus-search-followup.md` for what that would take.
 - Excerpts come from `docs-corpus.jsonl`, the published page-body feed. After ranking, the client schedules only the shards covering the returned pages, in result order (at most 8 per query, at most 4 corpus loads at a time across the client, 5 s enrichment deadline, 30 min shard cache). Concurrent queries share manifest and shard loads. A caller can stop waiting without cancelling another query's load; shared loads have their own 5 s deadline, and cancellations are not negative-cached. Each excerpt preserves source case and UTF-8 boundaries, considers the first 8 occurrences of each query term within the first 64 KB of the body, and chooses a window of up to 300 bytes plus ellipses. Whitespace snapping preserves a complete query hit. Missing, oversized, slow, or unmatched content falls back to the description; the corpus is never loaded in full.
 - `Product` filtering prefers exact product names, service aliases, and URL slugs, with multi-path matching for GPU Droplets (covering `/products/gpu-droplets/`, GPU-related pages under `/products/droplets/`, and GPU Droplets support/telemetry pages without pulling in Bare Metal GPUs; `docs-find-for-service` and `docs-get-quickstart` also route `"gpu droplets"` / `"gpu droplet"` to GPU Droplets docs) and `"gpu"` (spanning GPU Droplets, Bare Metal GPUs, and DOKS GPU docs). If none match, it uses whole section tokens with light stemming and prefixes of at least four characters, so short strings do not match arbitrary substrings.
-- `docs-find-for-service` uses per-service `llms.txt` files
+- `docs-find-for-service` uses per-service `llms.txt` files (and multi-path filtering for GPU Droplets), strips `index.html.md` to emit canonical URLs, and bounds output to `Limit` pages (default 30, max 50) with `Section` filtering and `Offset` pagination so large catalogs such as Kubernetes (450+ pages) do not flood agent context.
 - Uses `markdown_url` from the cached page index when available, including the last good index during refresh failures. Falls back to the `index.html.md` endpoint and then the original page URL without loading the index for a page read; only `docs.digitalocean.com` URLs are fetched. All requests and redirects must stay on the HTTPS `docs.digitalocean.com` origin. Each HTTP request has a 15 s timeout; oversized bodies are rejected even without a reliable `Content-Length` (10 MB accepted-body cap). Page windows do not bypass this response cap.
 - Control Panel, pricing and signup links in page prose carry `utm_source=docs-agent&utm_medium=mcp`, so a person who follows a link an agent passed on is attributed at signup. The site's markdown mirrors tag the same links with `utm_medium=md`; served pages retag those as `mcp`. Code, console API and OAuth paths, and links tagged by another source are left unchanged.
 - In-memory caching (30 min for pages, 1 hour for indexes); concurrent cold loads of the index share one fetch
@@ -118,6 +121,8 @@ Usage logs carry a `search_client_id` when `DOCS_SEARCH_CLIENT_ID_SECRET` is set
   Tool: `docs-find-for-service`
   Arguments:
     - `Service`: `"app platform"`
+    - `Section`: `"How-Tos"`
+    - `Limit`: `20`
 
 - **Get a quickstart guide:**
   Tool: `docs-get-quickstart`

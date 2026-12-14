@@ -275,6 +275,207 @@ func TestFindDocsForService(t *testing.T) {
 	}
 }
 
+func TestFindDocsForService_BoundsSectionsAndPagination(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	// Build a 45-entry service index across 3 sections (exceeding defaultServiceLimit=30).
+	largeEntries := make([]DocsEntry, 0, 45)
+	for i := 1; i <= 5; i++ {
+		largeEntries = append(largeEntries, DocsEntry{
+			Title:       "Getting Started Guide",
+			URL:         "https://docs.digitalocean.com/products/kubernetes/getting-started/p" + string(rune('0'+i)) + "/index.html.md",
+			Description: "Intro step.",
+			Section:     "Getting Started with DigitalOcean Kubernetes",
+		})
+	}
+	for i := 1; i <= 35; i++ {
+		largeEntries = append(largeEntries, DocsEntry{
+			Title:   "How-To Guide",
+			URL:     "https://docs.digitalocean.com/products/kubernetes/how-to/guide/index.html.md",
+			Section: "Kubernetes How-Tos",
+		})
+	}
+	for i := 1; i <= 5; i++ {
+		largeEntries = append(largeEntries, DocsEntry{
+			Title:   "Support Article",
+			URL:     "https://docs.digitalocean.com/products/kubernetes/support/item/index.html.md",
+			Section: "DigitalOcean Kubernetes Support",
+		})
+	}
+	largeIndex := &DocsIndex{Entries: largeEntries}
+
+	t.Run("default limit caps large index and includes section summary", func(t *testing.T) {
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes"}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, `Documentation for "kubernetes" (showing 1-30 of 45 pages):`)
+		require.Contains(t, text, "Sections: Getting Started with DigitalOcean Kubernetes (5), Kubernetes How-Tos (35), DigitalOcean Kubernetes Support (5)")
+		require.Contains(t, text, "Offset=30")
+		require.Contains(t, text, `Product="kubernetes"`)
+		require.NotContains(t, text, "index.html.md", "URLs should be canonicalized")
+		require.NotContains(t, text, "### DigitalOcean Kubernetes Support", "entries beyond limit should not be rendered")
+	})
+
+	t.Run("offset paginates to final page without continuation footer", func(t *testing.T) {
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Offset": float64(30)}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, `Documentation for "kubernetes" (showing 31-45 of 45 pages):`)
+		require.Contains(t, text, "### Kubernetes How-Tos")
+		require.Contains(t, text, "### DigitalOcean Kubernetes Support")
+		require.NotContains(t, text, "Pass Offset=")
+	})
+
+	t.Run("section filter matches by keyword and stem", func(t *testing.T) {
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Section": "support"}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, `Documentation for "kubernetes" in section "support" (5 pages):`)
+		require.Contains(t, text, "### DigitalOcean Kubernetes Support")
+		require.NotContains(t, text, "### Kubernetes How-Tos")
+	})
+
+	t.Run("exact section match wins over broader token match", func(t *testing.T) {
+		netIndex := &DocsIndex{
+			Entries: []DocsEntry{
+				{Title: "VPC Overview", URL: "https://docs.digitalocean.com/products/networking/vpc/", Section: "VPC"},
+				{Title: "VPC Peering Overview", URL: "https://docs.digitalocean.com/products/networking/vpc-peering/", Section: "VPC Peering"},
+			},
+		}
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("networking").Return(netIndex, nil)
+
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "networking", "Section": "vpc"}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, "VPC Overview")
+		require.NotContains(t, text, "VPC Peering Overview")
+	})
+
+	t.Run("unknown or punctuation-only section lists available sections", func(t *testing.T) {
+		for _, badSection := range []string{"billing", "---"} {
+			mock := NewMockDocsService(ctrl)
+			mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+			tool := setupDocsToolWithMock(mock)
+			resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Section": badSection}},
+			})
+			require.NoError(t, err)
+			require.False(t, resp.IsError)
+
+			text := resp.Content[0].(mcp.TextContent).Text
+			require.Contains(t, text, "No section matching")
+			require.Contains(t, text, "- Kubernetes How-Tos (35)")
+			require.Contains(t, text, "- DigitalOcean Kubernetes Support (5)")
+		}
+	})
+
+	t.Run("invalid and past-end offset return errors", func(t *testing.T) {
+		for _, badOffset := range []any{float64(-1), float64(1.5), "10"} {
+			mock := NewMockDocsService(ctrl)
+			tool := setupDocsToolWithMock(mock)
+			resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Offset": badOffset}},
+			})
+			require.NoError(t, err)
+			require.True(t, resp.IsError)
+		}
+
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Offset": float64(45)}},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.IsError)
+		require.Contains(t, resp.Content[0].(mcp.TextContent).Text, "Offset 45 is past the end")
+	})
+
+	t.Run("whitespace service returns error and nil offset defaults to zero", func(t *testing.T) {
+		mock := NewMockDocsService(ctrl)
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "   "}},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.IsError)
+
+		smallIndex := &DocsIndex{
+			Entries: []DocsEntry{
+				{Title: "Overview", URL: "https://docs.digitalocean.com/products/volumes/index.html.md"},
+			},
+		}
+		mock.EXPECT().GetServiceIndex("volumes").Return(smallIndex, nil)
+		resp, err = tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "volumes", "Offset": nil}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, "### General")
+		require.NotContains(t, text, "index.html.md")
+	})
+
+	t.Run("fallback path supports section, limit, offset, and canonical URLs", func(t *testing.T) {
+		mainIndex := &DocsIndex{
+			Entries: []DocsEntry{
+				{Title: "Valkey Quickstart", URL: "https://docs.digitalocean.com/products/databases/valkey/quickstart/index.html.md", Section: "Databases"},
+				{Title: "Valkey How-To", URL: "https://docs.digitalocean.com/products/databases/valkey/how-to/index.html.md", Section: "Databases"},
+				{Title: "Valkey Support", URL: "https://docs.digitalocean.com/support/valkey/index.html.md", Section: "Support"},
+			},
+			Sections: []string{"Databases", "Support"},
+		}
+		mock := NewMockDocsService(ctrl)
+		mock.EXPECT().GetServiceIndex("valkey").Return(nil, nil)
+		mock.EXPECT().GetDocsIndex().Return(mainIndex, nil)
+
+		tool := setupDocsToolWithMock(mock)
+		resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "valkey", "Section": "databases", "Limit": float64(1), "Offset": float64(0)}},
+		})
+		require.NoError(t, err)
+		require.False(t, resp.IsError)
+
+		text := resp.Content[0].(mcp.TextContent).Text
+		require.Contains(t, text, `Documentation related to "valkey" in section "databases" (showing 1-1 of 2 results):`)
+		require.Contains(t, text, "Offset=1")
+		require.NotContains(t, text, "Valkey Support")
+		require.NotContains(t, text, "index.html.md")
+	})
+}
+
 func TestGetQuickstart(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

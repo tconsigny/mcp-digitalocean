@@ -15,6 +15,7 @@ import (
 
 const (
 	defaultSearchLimit       = 10
+	defaultServiceLimit      = 30
 	defaultTroubleshootLimit = 5
 	maxResultLimit           = 50
 
@@ -225,42 +226,184 @@ func (d *DocsTool) getDoc(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
+func parseOffset(args map[string]any) (int, error) {
+	raw, exists := args["Offset"]
+	if !exists || raw == nil {
+		return 0, nil
+	}
+	value, ok := raw.(float64)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || math.Trunc(value) != value || value > math.MaxInt32 {
+		return 0, fmt.Errorf("Offset must be a non-negative integer")
+	}
+	return int(value), nil
+}
+
+func entrySection(e DocsEntry) string {
+	if e.Section == "" {
+		return "General"
+	}
+	return e.Section
+}
+
+// matchSections filters section names against a caller-supplied Section filter.
+// Exact normalized matches win so a short name like "VPC" does not also match
+// "VPC Peering"; otherwise every query term must match a token of the section
+// name (exact, light-stemmed, or 4+ character prefix). Punctuation-only input
+// matches nothing.
+func matchSections(sections []string, filter string) []string {
+	want := normalizeFacet(filter)
+	if want == "" {
+		return nil
+	}
+	var exact []string
+	for _, sec := range sections {
+		if normalizeFacet(sec) == want {
+			exact = append(exact, sec)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	terms := fieldTerms(want)
+	var matched []string
+	for _, sec := range sections {
+		secTokens := fieldTerms(normalizeFacet(sec))
+		ok := true
+		for _, term := range terms {
+			if !term.matchesTokens(secTokens) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matched = append(matched, sec)
+		}
+	}
+	return matched
+}
+
+func writeSectionSummary(sb *strings.Builder, sections []string, counts map[string]int) {
+	sb.WriteString("Sections: ")
+	for i, sec := range sections {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		fmt.Fprintf(sb, "%s (%d)", sec, counts[sec])
+	}
+	sb.WriteString("\n\n")
+}
+
+func writeAvailableSections(sb *strings.Builder, sections []string, counts map[string]int) {
+	sb.WriteString("Available sections:\n")
+	for _, sec := range sections {
+		fmt.Fprintf(sb, "- %s (%d)\n", sec, counts[sec])
+	}
+}
+
 // findDocsForService returns documentation pages for a specific DigitalOcean service.
 func (d *DocsTool) findDocsForService(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 
-	service, ok := args["Service"].(string)
+	rawService, ok := args["Service"].(string)
+	service := strings.TrimSpace(rawService)
 	if !ok || service == "" {
 		return mcp.NewToolResultError("Service is required and must be a non-empty string"), nil
 	}
+
+	limit := parseLimit(args, defaultServiceLimit)
+	offset, err := parseOffset(args)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	sectionFilter, _ := args["Section"].(string)
+	sectionFilter = strings.TrimSpace(sectionFilter)
 
 	slug := resolveServiceSlug(service)
 
 	// Try service-specific llms.txt first
 	serviceIndex, err := d.client.GetServiceIndex(slug)
 	if err == nil && serviceIndex != nil && len(serviceIndex.Entries) > 0 {
-		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("Documentation for %q (%d pages):\n\n", service, len(serviceIndex.Entries)))
-
-		// Group by section
 		sectionEntries := make(map[string][]DocsEntry)
+		sectionCounts := make(map[string]int)
 		var sectionOrder []string
 		for _, entry := range serviceIndex.Entries {
-			if _, exists := sectionEntries[entry.Section]; !exists {
-				sectionOrder = append(sectionOrder, entry.Section)
+			sec := entrySection(entry)
+			if _, exists := sectionEntries[sec]; !exists {
+				sectionOrder = append(sectionOrder, sec)
 			}
-			sectionEntries[entry.Section] = append(sectionEntries[entry.Section], entry)
+			sectionEntries[sec] = append(sectionEntries[sec], entry)
+			sectionCounts[sec]++
 		}
 
-		for _, section := range sectionOrder {
-			sb.WriteString(fmt.Sprintf("### %s\n", section))
-			for _, e := range sectionEntries[section] {
-				sb.WriteString(fmt.Sprintf("- %s: %s\n", e.Title, e.URL))
-				if e.Description != "" {
-					sb.WriteString(fmt.Sprintf("  %s\n", e.Description))
-				}
+		selectedSections := sectionOrder
+		if sectionFilter != "" {
+			selectedSections = matchSections(sectionOrder, sectionFilter)
+			if len(selectedSections) == 0 {
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "No section matching %q found in documentation for %q.\n\n", sectionFilter, service)
+				writeAvailableSections(&sb, sectionOrder, sectionCounts)
+				return mcp.NewToolResultText(sb.String()), nil
 			}
-			sb.WriteByte('\n')
+		}
+
+		var entries []DocsEntry
+		for _, sec := range selectedSections {
+			entries = append(entries, sectionEntries[sec]...)
+		}
+
+		total := len(entries)
+		if offset >= total {
+			return mcp.NewToolResultError(fmt.Sprintf("Offset %d is past the end of the list (%d pages)", offset, total)), nil
+		}
+		end := min(offset+limit, total)
+		page := entries[offset:end]
+		truncated := offset > 0 || end < total
+
+		var sb strings.Builder
+		switch {
+		case sectionFilter != "" && truncated:
+			fmt.Fprintf(&sb, "Documentation for %q in section %q (showing %d-%d of %d pages):\n\n", service, sectionFilter, offset+1, end, total)
+		case sectionFilter != "":
+			fmt.Fprintf(&sb, "Documentation for %q in section %q (%d pages):\n\n", service, sectionFilter, total)
+		case truncated:
+			fmt.Fprintf(&sb, "Documentation for %q (showing %d-%d of %d pages):\n\n", service, offset+1, end, total)
+		default:
+			fmt.Fprintf(&sb, "Documentation for %q (%d pages):\n\n", service, total)
+		}
+
+		if truncated && len(selectedSections) > 1 {
+			writeSectionSummary(&sb, selectedSections, sectionCounts)
+		}
+
+		var currentSection string
+		for _, e := range page {
+			sec := entrySection(e)
+			if sec != currentSection {
+				if currentSection != "" {
+					sb.WriteByte('\n')
+				}
+				fmt.Fprintf(&sb, "### %s\n", sec)
+				currentSection = sec
+			}
+			fmt.Fprintf(&sb, "- %s: %s\n", e.Title, canonicalDocURL(e.URL))
+			if e.Description != "" {
+				fmt.Fprintf(&sb, "  %s\n", e.Description)
+			}
+		}
+		sb.WriteByte('\n')
+
+		if end < total {
+			switch {
+			case sectionFilter != "":
+				fmt.Fprintf(&sb, "Showing %d-%d of %d pages in section %q. Pass Offset=%d for the next page, or use docs-search with Product=%q for keyword search.\n",
+					offset+1, end, total, sectionFilter, end, service)
+			case len(selectedSections) > 1:
+				fmt.Fprintf(&sb, "Showing %d-%d of %d pages. Pass Section (from the Sections list above) to narrow, Offset=%d for the next page, or use docs-search with Product=%q for keyword search.\n",
+					offset+1, end, total, end, service)
+			default:
+				fmt.Fprintf(&sb, "Showing %d-%d of %d pages. Pass Offset=%d for the next page, or use docs-search with Product=%q for keyword search.\n",
+					offset+1, end, total, end, service)
+			}
 		}
 
 		return mcp.NewToolResultText(sb.String()), nil
@@ -279,18 +422,64 @@ func (d *DocsTool) findDocsForService(_ context.Context, req mcp.CallToolRequest
 			service, strings.Join(mainIndex.Sections, ", "))), nil
 	}
 
-	maxResults := 20
-	if len(results) > maxResults {
-		results = results[:maxResults]
+	if sectionFilter != "" {
+		sectionCounts := make(map[string]int)
+		var sectionOrder []string
+		for _, r := range results {
+			sec := entrySection(r)
+			if _, exists := sectionCounts[sec]; !exists {
+				sectionOrder = append(sectionOrder, sec)
+			}
+			sectionCounts[sec]++
+		}
+		matched := matchSections(sectionOrder, sectionFilter)
+		if len(matched) == 0 {
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "No section matching %q found in documentation related to %q.\n\n", sectionFilter, service)
+			writeAvailableSections(&sb, sectionOrder, sectionCounts)
+			return mcp.NewToolResultText(sb.String()), nil
+		}
+		allowed := make(map[string]struct{}, len(matched))
+		for _, sec := range matched {
+			allowed[sec] = struct{}{}
+		}
+		filtered := make([]DocsEntry, 0, len(results))
+		for _, r := range results {
+			if _, ok := allowed[entrySection(r)]; ok {
+				filtered = append(filtered, r)
+			}
+		}
+		results = filtered
 	}
 
+	total := len(results)
+	if offset >= total {
+		return mcp.NewToolResultError(fmt.Sprintf("Offset %d is past the end of the list (%d results)", offset, total)), nil
+	}
+	end := min(offset+limit, total)
+	page := results[offset:end]
+	truncated := offset > 0 || end < total
+
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Documentation related to %q (%d results):\n\n", service, len(results)))
-	for _, r := range results {
-		sb.WriteString(fmt.Sprintf("- %s: %s\n", r.Title, r.URL))
+	switch {
+	case sectionFilter != "" && truncated:
+		fmt.Fprintf(&sb, "Documentation related to %q in section %q (showing %d-%d of %d results):\n\n", service, sectionFilter, offset+1, end, total)
+	case sectionFilter != "":
+		fmt.Fprintf(&sb, "Documentation related to %q in section %q (%d results):\n\n", service, sectionFilter, total)
+	case truncated:
+		fmt.Fprintf(&sb, "Documentation related to %q (showing %d-%d of %d results):\n\n", service, offset+1, end, total)
+	default:
+		fmt.Fprintf(&sb, "Documentation related to %q (%d results):\n\n", service, total)
+	}
+	for _, r := range page {
+		fmt.Fprintf(&sb, "- %s: %s\n", r.Title, canonicalDocURL(r.URL))
 		if r.Description != "" {
-			sb.WriteString(fmt.Sprintf("  %s\n", r.Description))
+			fmt.Fprintf(&sb, "  %s\n", r.Description)
 		}
+	}
+	if end < total {
+		fmt.Fprintf(&sb, "\nShowing %d-%d of %d results. Pass Offset=%d for the next page, or use docs-search for keyword search.\n",
+			offset+1, end, total, end)
 	}
 
 	return mcp.NewToolResultText(sb.String()), nil
@@ -442,8 +631,11 @@ func (d *DocsTool) Tools() []server.ServerTool {
 				"docs-find-for-service",
 				common.WithHints(common.HintsRead),
 				common.WithRisk(common.RiskLow),
-				mcp.WithDescription("Given a DigitalOcean service name (e.g., \"droplets\", \"managed kubernetes\", \"app platform\"), return a list of relevant documentation pages with titles and URLs."),
-				mcp.WithString("Service", mcp.Required(), mcp.Description("DigitalOcean service name (e.g., \"droplets\", \"kubernetes\", \"app platform\", \"databases\")")),
+				mcp.WithDescription("Browse documentation pages for a DigitalOcean service (e.g., \"droplets\", \"kubernetes\", \"app platform\", \"databases\"), grouped by section with canonical URLs and descriptions. Returns up to Limit pages (default 30, max 50) with a section summary when truncated; use Section or Offset to narrow or paginate, or docs-search with Product for keyword search."),
+				mcp.WithString("Service", mcp.Required(), mcp.Description("DigitalOcean service name (e.g., \"droplets\", \"kubernetes\", \"app platform\", \"databases\", \"gpu droplets\")")),
+				mcp.WithString("Section", mcp.Description("Optional section name or keyword to filter by (e.g., \"How-Tos\", \"Getting Started\", \"Support\", \"PostgreSQL\", \"VPC\").")),
+				mcp.WithNumber("Limit", mcp.DefaultNumber(defaultServiceLimit), mcp.Description("Maximum number of pages to return (1 to 50, default 30)")),
+				mcp.WithNumber("Offset", mcp.DefaultNumber(0), mcp.Description("Zero-based number of matching pages to skip for pagination (default 0)")),
 			),
 		},
 		{
