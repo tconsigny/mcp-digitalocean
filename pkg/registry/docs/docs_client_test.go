@@ -1,6 +1,8 @@
 package docs
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -156,8 +158,10 @@ func TestResolveServiceSlug(t *testing.T) {
 		{"app platform", "app-platform"},
 		{"apps", "app-platform"},
 		{"gpu", "bare-metal-gpus"},
-		{"gpu droplets", "droplets"},
-		{"gpu-droplets", "droplets"},
+		{"gpu droplets", "gpu-droplets"},
+		{"gpu-droplets", "gpu-droplets"},
+		{"gpu droplet", "gpu-droplets"},
+		{"gpu-droplet", "gpu-droplets"},
 		{"vms", "droplets"},
 		{"dbaas", "databases"},
 		{"object storage", "spaces"},
@@ -435,14 +439,27 @@ func TestFilterByProduct_GPUDropletsAndBareMetal(t *testing.T) {
 			Section: "Droplets",
 		},
 		{
+			Title:       "Spot GPU Droplets vs On-Demand GPU Droplets",
+			URL:         "https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
+			Description: "Differences between spot and on-demand GPU Droplet capacity tiers, including pricing and reclamation.",
+			Section:     "Droplets",
+		},
+		{
+			Title:       "Droplet Pricing",
+			URL:         "https://docs.digitalocean.com/products/droplets/details/pricing/",
+			Description: "Pricing for Basic, General Purpose, CPU-Optimized, Memory-Optimized, Storage-Optimized, and GPU Droplets.",
+			Section:     "Droplets",
+		},
+		{
 			Title:   "GPU Droplets Support",
 			URL:     "https://docs.digitalocean.com/support/gpu-droplets/",
 			Section: "Support",
 		},
 		{
-			Title:   "How to Create a Droplet",
-			URL:     "https://docs.digitalocean.com/products/droplets/how-to/create/",
-			Section: "Droplets",
+			Title:       "How to Create a Droplet",
+			URL:         "https://docs.digitalocean.com/products/droplets/how-to/create/",
+			Description: "Create a new Linux virtual machine from the control panel or API.",
+			Section:     "Droplets",
 		},
 		{
 			Title:   "Bare Metal GPUs",
@@ -464,12 +481,14 @@ func TestFilterByProduct_GPUDropletsAndBareMetal(t *testing.T) {
 		return out
 	}
 
-	for _, product := range []string{"gpu droplets", "GPU Droplets", "gpu-droplets"} {
+	for _, product := range []string{"gpu droplets", "GPU Droplets", "gpu-droplets", "gpu droplet", "gpu-droplet"} {
 		filtered := filterByProduct(index, product)
 		require.ElementsMatch(t, []string{
 			"https://docs.digitalocean.com/products/gpu-droplets/",
 			"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
 			"https://docs.digitalocean.com/products/droplets/details/spot-gpu-capacity/",
+			"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
+			"https://docs.digitalocean.com/products/droplets/details/pricing/",
 			"https://docs.digitalocean.com/support/gpu-droplets/",
 		}, urlsOf(filtered), "product=%q should return GPU Droplet docs without Bare Metal or non-GPU Droplets", product)
 	}
@@ -482,8 +501,55 @@ func TestFilterByProduct_GPUDropletsAndBareMetal(t *testing.T) {
 		"https://docs.digitalocean.com/products/gpu-droplets/",
 		"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
 		"https://docs.digitalocean.com/products/droplets/details/spot-gpu-capacity/",
+		"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
+		"https://docs.digitalocean.com/products/droplets/details/pricing/",
 		"https://docs.digitalocean.com/support/gpu-droplets/",
 		"https://docs.digitalocean.com/products/bare-metal-gpus/",
 		"https://docs.digitalocean.com/products/kubernetes/how-to/gpu-worker-nodes/",
 	}, urlsOf(allGPU), "product=gpu should span GPU Droplets, Bare Metal GPUs, and DOKS GPU docs")
+}
+
+func TestGetServiceIndex_GPUDroplets(t *testing.T) {
+	indexJSON := `[
+		{"title":"How to Create GPU Droplets","url":"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/","product":"Droplets","section":"how-to","description":"Create a GPU Droplet."},
+		{"title":"Spot GPU Droplets vs On-Demand","url":"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/","product":"Droplets","section":"concepts","description":"Compare spot and on-demand GPU Droplets."},
+		{"title":"How to Create a Droplet","url":"https://docs.digitalocean.com/products/droplets/how-to/create/","product":"Droplets","section":"how-to","description":"Create a Linux VM."},
+		{"title":"Bare Metal GPUs","url":"https://docs.digitalocean.com/products/bare-metal-gpus/","product":"Bare Metal GPUs","section":"","description":"Bare metal servers."}
+	]`
+	client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == llmsIndexPath {
+			_, _ = w.Write([]byte(indexJSON))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+
+	idx, err := client.GetServiceIndex("gpu droplets")
+	require.NoError(t, err)
+	require.NotNil(t, idx)
+	require.Len(t, idx.Entries, 2)
+	require.ElementsMatch(t, []string{
+		"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
+		"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
+	}, []string{idx.Entries[0].URL, idx.Entries[1].URL})
+}
+
+func TestFindQuickstart_GPUDroplets(t *testing.T) {
+	gpuSetup := "# Recommended Drivers and Software for GPU Droplets\n\n" + strings.Repeat("Install NVIDIA drivers and CUDA toolkit. ", 5)
+	cpuQuickstart := "# Droplet Quickstart\n\n" + strings.Repeat("Create a standard Droplet. ", 5)
+	client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/products/droplets/getting-started/recommended-gpu-setup/index.html.md":
+			_, _ = w.Write([]byte(gpuSetup))
+		case "/products/droplets/getting-started/quickstart/index.html.md":
+			_, _ = w.Write([]byte(cpuQuickstart))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	pageURL, content, err := client.FindQuickstart("gpu droplets")
+	require.NoError(t, err)
+	require.Equal(t, "https://docs.digitalocean.com/products/droplets/getting-started/recommended-gpu-setup/", pageURL)
+	require.Contains(t, content, "GPU Droplets")
 }

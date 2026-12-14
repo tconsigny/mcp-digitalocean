@@ -518,6 +518,29 @@ func (d *DocsClient) GetServiceIndex(service string) (*DocsIndex, error) {
 		return cached.(*DocsIndex), nil
 	}
 
+	if slug == "gpu-droplets" {
+		if mainIndex, err := d.GetDocsIndex(); err == nil && mainIndex != nil {
+			filtered := filterByProduct(mainIndex, "gpu droplets")
+			if len(filtered.Entries) > 0 {
+				ttl := indexCacheTTL
+				if filtered.Source != "llms-index.json" {
+					ttl = fallbackIndexCacheTTL
+				}
+				d.cache.set(cacheKey, filtered, ttl)
+				return filtered, nil
+			}
+		}
+		if dropletsIndex, err := d.GetServiceIndex("droplets"); err == nil && dropletsIndex != nil {
+			filtered := filterByProduct(dropletsIndex, "gpu droplets")
+			if len(filtered.Entries) > 0 {
+				d.cache.set(cacheKey, filtered, indexCacheTTL)
+				return filtered, nil
+			}
+		}
+		d.cache.set(cacheKey, nil, negativeCacheTTL)
+		return nil, nil
+	}
+
 	// Try products path first, then platform, then reference
 	paths := []string{
 		fmt.Sprintf("%s/products/%s/llms.txt", docsBase, slug),
@@ -795,30 +818,42 @@ func rankEntries(results []scoredEntry) []DocsEntry {
 	return entries
 }
 
-// isGPUDropletsEntry reports whether entry belongs to GPU Droplets docs,
-// which span the GPU Droplets hub page, GPU guides under /products/droplets/,
-// and GPU Droplets support/telemetry pages (distinct from Bare Metal GPUs).
-func isGPUDropletsEntry(section, path string) bool {
-	if section == "gpu droplets" {
-		return true
+func hasGPUToken(tokens entryTokens) bool {
+	for _, list := range [][]queryTerm{tokens.title, tokens.description, tokens.url} {
+		for _, tok := range list {
+			if tok.text == "gpu" || tok.text == "gpus" {
+				return true
+			}
+		}
 	}
-	if strings.Contains(path, "/gpu-droplets") || strings.Contains(path, "-gpu-droplets") {
-		return true
-	}
-	return strings.Contains(path, "/products/droplets/") && strings.Contains(path, "gpu")
+	return false
 }
 
-func matchesExactProduct(entry DocsEntry, want, alias, slug string) bool {
+// isGPUDropletsEntry reports whether entry belongs to GPU Droplets docs,
+// which span the GPU Droplets hub page, GPU-related guides and details under
+// /products/droplets/, and GPU Droplets support/telemetry pages (distinct
+// from Bare Metal GPUs).
+func isGPUDropletsEntry(section, path string, tokens entryTokens) bool {
+	if section == "gpu droplets" || section == "gpu droplet" {
+		return true
+	}
+	if strings.Contains(path, "/gpu-droplet") || strings.Contains(path, "-gpu-droplet") {
+		return true
+	}
+	return strings.Contains(path, "/products/droplets/") && hasGPUToken(tokens)
+}
+
+func matchesExactProduct(entry DocsEntry, tokens entryTokens, want, alias, slug string) bool {
 	section := normalizeFacet(entry.Section)
 	path := urlPathLower(entry.URL)
 	switch want {
-	case "gpu droplets":
-		return isGPUDropletsEntry(section, path)
+	case "gpu droplets", "gpu droplet":
+		return isGPUDropletsEntry(section, path, tokens)
 	case "gpu", "gpus":
 		return section == "bare metal gpus" ||
 			strings.Contains(path, "/bare-metal-gpus/") ||
-			isGPUDropletsEntry(section, path) ||
-			(strings.Contains(path, "/products/kubernetes/") && strings.Contains(path, "gpu"))
+			isGPUDropletsEntry(section, path, tokens) ||
+			(strings.Contains(path, "/products/kubernetes/") && hasGPUToken(tokens))
 	default:
 		return section == want || section == alias || strings.Contains(path, slug)
 	}
@@ -837,7 +872,7 @@ func filterByProduct(index *DocsIndex, product string) *DocsIndex {
 	exact := make([]bool, len(index.Entries))
 	hasExact := false
 	for i, entry := range index.Entries {
-		exact[i] = matchesExactProduct(entry, want, alias, slug)
+		exact[i] = matchesExactProduct(entry, index.entryTokensAt(i), want, alias, slug)
 		hasExact = hasExact || exact[i]
 	}
 	terms := fieldTerms(want)
@@ -1029,11 +1064,18 @@ func (d *DocsClient) FindQuickstart(service string) (string, string, error) {
 	}
 
 	// Try common quickstart URL patterns
-	patterns := []string{
+	var patterns []string
+	if slug == "gpu-droplets" {
+		patterns = []string{
+			fmt.Sprintf("%s/products/droplets/getting-started/recommended-gpu-setup/", docsBase),
+			fmt.Sprintf("%s/products/droplets/how-to/gpu/create/", docsBase),
+		}
+	}
+	patterns = append(patterns,
 		fmt.Sprintf("%s/products/%s/getting-started/quickstart/", docsBase, slug),
 		fmt.Sprintf("%s/products/%s/getting-started/", docsBase, slug),
 		fmt.Sprintf("%s/products/%s/quickstart/", docsBase, slug),
-	}
+	)
 
 	for _, url := range patterns {
 		content, err := d.FetchDocPage(url)
@@ -1447,8 +1489,10 @@ var serviceAliases = map[string]string{
 	"dedicated-inference":  "inference",
 	"gpu":                  "bare-metal-gpus",
 	"bare metal":           "bare-metal-gpus",
-	"gpu droplets":         "droplets",
-	"gpu-droplets":         "droplets",
+	"gpu droplets":         "gpu-droplets",
+	"gpu-droplets":         "gpu-droplets",
+	"gpu droplet":          "gpu-droplets",
+	"gpu-droplet":          "gpu-droplets",
 	"inference":            "inference",
 	"inference hub":        "inference",
 	"cspm":                 "cspm",

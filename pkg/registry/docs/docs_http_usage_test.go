@@ -322,3 +322,68 @@ func TestRateLimit_EnforceLogsEvictedPendingInUsageLog(t *testing.T) {
 	}
 	require.Equal(t, 4, total429, "evicting a bucket with pending 429s must flush them into usage logs")
 }
+
+func TestRateLimit_EnforceLogsPeriodicSweepPendingInUsageLog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := NewMockDocsService(ctrl)
+	m.EXPECT().GetDocsIndex().Return(searchTestIndex(), nil).AnyTimes()
+	m.EXPECT().ContentExcerpts(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string]string{}).AnyTimes()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	rl := newRateLimiter(RateLimitConfig{
+		Mode:            RateLimitEnforce,
+		RPS:             1,
+		Burst:           1,
+		IdleTTL:         10 * time.Minute,
+		TrustedIPHeader: cfIP,
+	}, logger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+	h := rl.wrap(newSearchHandler(m, logger))
+
+	sendFrom := func(ip string) int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/search?q=droplet", nil)
+		req.Header.Set(cfIP, ip)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	firstIP := "203.0.113.7"
+	require.Equal(t, http.StatusOK, sendFrom(firstIP))
+	for range 110 {
+		require.Equal(t, http.StatusTooManyRequests, sendFrom(firstIP))
+	}
+
+	targetShard := maphash.String(rl.seed, firstIP) % limiterShards
+	var peerIP string
+	for i := 1; i <= 254; i++ {
+		for j := 1; j <= 254 && peerIP == ""; j++ {
+			cand := "198.51." + strconv.Itoa(i) + "." + strconv.Itoa(j)
+			if maphash.String(rl.seed, cand)%limiterShards == targetShard {
+				peerIP = cand
+			}
+		}
+		if peerIP != "" {
+			break
+		}
+	}
+	require.NotEmpty(t, peerIP)
+
+	now = now.Add(time.Minute + time.Second)
+	require.Equal(t, http.StatusOK, sendFrom(peerIP))
+
+	var total429 int
+	for _, l := range usageLogs(t, &buf) {
+		if l["search_status"] == float64(http.StatusTooManyRequests) {
+			require.Contains(t, l, "duration_ms")
+			if c, ok := l["search_rejected_count"].(float64); ok {
+				total429 += int(c)
+			} else {
+				total429++
+			}
+		}
+	}
+	require.Equal(t, 110, total429, "all 110 rejected requests must be logged after the periodic sweep")
+}

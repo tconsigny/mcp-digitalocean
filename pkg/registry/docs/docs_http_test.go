@@ -447,6 +447,56 @@ func TestRateLimit_FlushesPendingOnEviction(t *testing.T) {
 	require.Equal(t, 4, v.evictedRejected, "evicting a bucket with pending rejections must surface them")
 }
 
+func TestRateLimit_PeriodicSweepFlushesPendingWithoutFullShard(t *testing.T) {
+	// Default MaxClients (100k) keeps the shard far below capacity; a burst-and-leave
+	// client must still have its trailing 429s flushed once IdleTTL/10 elapses.
+	rl := newRateLimiter(RateLimitConfig{
+		Mode:            RateLimitEnforce,
+		RPS:             1,
+		Burst:           1,
+		IdleTTL:         10 * time.Minute,
+		TrustedIPHeader: cfIP,
+	}, quietLogger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+
+	// Client "a" uses its burst, then triggers 110 429s (1 logged immediately + 109 pending).
+	require.True(t, rl.take("a").allowed)
+	require.True(t, rl.take("a").logReject)
+	for range 109 {
+		v := rl.take("a")
+		require.False(t, v.allowed)
+		require.False(t, v.logReject)
+	}
+	require.Equal(t, 109, rejectLinesPending(rl, "a"))
+
+	// Find a second client on the same shard (only 2 clients total in the shard).
+	targetShard := maphash.String(rl.seed, "a") % limiterShards
+	var peer string
+	for i := 0; i < 10_000; i++ {
+		cand := "peer-" + strconv.Itoa(i)
+		if maphash.String(rl.seed, cand)%limiterShards == targetShard {
+			peer = cand
+			break
+		}
+	}
+	require.NotEmpty(t, peer)
+
+	// Advance past IdleTTL/10 (1m) and let peer hit the shard: pending 109 must flush.
+	now = now.Add(time.Minute + time.Second)
+	v := rl.take(peer)
+	require.True(t, v.allowed)
+	require.Equal(t, 109, v.evictedRejected, "periodic shard sweep must flush pending rejections on non-full shards")
+	require.Equal(t, 0, rejectLinesPending(rl, "a"))
+
+	// Advance past IdleTTL (10m) and let peer hit again: idle bucket "a" is reclaimed.
+	now = now.Add(11 * time.Minute)
+	v = rl.take(peer)
+	require.True(t, v.allowed)
+	require.Equal(t, 0, v.evictedRejected)
+	require.Equal(t, 1, rl.size(), "idle bucket should be deleted after IdleTTL even when shard is not full")
+}
+
 func rejectLinesPending(rl *rateLimiter, key string) int {
 	s := &rl.shards[maphash.String(rl.seed, key)%limiterShards]
 	s.mu.Lock()

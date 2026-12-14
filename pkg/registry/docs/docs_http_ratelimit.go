@@ -204,6 +204,7 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 			attrs := []any{
 				"search_status", http.StatusTooManyRequests,
 				"search_error_id", "too_many_requests",
+				"duration_ms", int64(0),
 			}
 			if v.evictedRejected > 1 {
 				attrs = append(attrs, "search_rejected_count", v.evictedRejected)
@@ -242,8 +243,9 @@ func (rl *rateLimiter) take(key string) verdict {
 	defer s.mu.Unlock()
 
 	now := rl.now()
+	flushed := rl.sweepShardLocked(s, key, now)
 	b, evicted := rl.bucketLocked(s, key, now)
-	v := verdict{allowed: b.limiter.AllowN(now, 1), evictedRejected: evicted}
+	v := verdict{allowed: b.limiter.AllowN(now, 1), evictedRejected: flushed + evicted}
 	if v.allowed {
 		// Flush trailing rejections once the cooldown has elapsed so a burst
 		// followed by normal traffic does not leave rejections unreported.
@@ -271,11 +273,47 @@ func (rl *rateLimiter) take(key string) verdict {
 	return v
 }
 
+// sweepShardLocked runs at most once per IdleTTL/10 regardless of shard
+// fullness. It deletes idle buckets (collecting any pending rejections) and
+// flushes pending rejections on other buckets whose rejectLogInterval has
+// elapsed so burst-and-leave clients do not leave 429s unreported on
+// low-cardinality shards. The active key is skipped so take() can flush its
+// pending count with full per-client usage fields.
+func (rl *rateLimiter) sweepShardLocked(s *limiterShard, excludeKey string, now time.Time) int {
+	if len(s.clients) == 0 {
+		return 0
+	}
+	if s.lastSweep.IsZero() {
+		s.lastSweep = now
+		return 0
+	}
+	if now.Sub(s.lastSweep) < rl.cfg.IdleTTL/10 {
+		return 0
+	}
+	s.lastSweep = now
+	flushed := 0
+	for k, b := range s.clients {
+		if k == excludeKey {
+			continue
+		}
+		if now.Sub(b.lastSeen) > rl.cfg.IdleTTL {
+			flushed += b.pending
+			delete(s.clients, k)
+			continue
+		}
+		if b.pending > 0 && (b.lastRejectLog.IsZero() || now.Sub(b.lastRejectLog) >= rejectLogInterval) {
+			flushed += b.pending
+			b.pending = 0
+			b.lastRejectLog = now
+		}
+	}
+	return flushed
+}
+
 // bucketLocked returns the bucket for key, creating it if needed, along with
-// any pending rejection counts carried by buckets swept or evicted. A full
-// shard drops idle buckets (at most once per IdleTTL/10, so a flood of new
-// clients does not rescan on every request) and otherwise evicts one
-// arbitrary bucket; both costs are bounded by the shard size, not the total.
+// any pending rejection counts carried by an evicted bucket. When a shard is
+// already at capacity after the periodic sweep, it evicts one arbitrary bucket;
+// both costs are bounded by the shard size, not the total.
 func (rl *rateLimiter) bucketLocked(s *limiterShard, key string, now time.Time) (*clientBucket, int) {
 	if b, ok := s.clients[key]; ok {
 		b.lastSeen = now
@@ -283,21 +321,10 @@ func (rl *rateLimiter) bucketLocked(s *limiterShard, key string, now time.Time) 
 	}
 	evicted := 0
 	if len(s.clients) >= rl.perShard {
-		if now.Sub(s.lastSweep) >= rl.cfg.IdleTTL/10 {
-			s.lastSweep = now
-			for k, b := range s.clients {
-				if now.Sub(b.lastSeen) > rl.cfg.IdleTTL {
-					evicted += b.pending
-					delete(s.clients, k)
-				}
-			}
-		}
-		if len(s.clients) >= rl.perShard {
-			for k, b := range s.clients {
-				evicted += b.pending
-				delete(s.clients, k)
-				break
-			}
+		for k, b := range s.clients {
+			evicted += b.pending
+			delete(s.clients, k)
+			break
 		}
 	}
 	b := &clientBucket{limiter: rate.NewLimiter(rate.Limit(rl.cfg.RPS), rl.cfg.Burst), lastSeen: now}
