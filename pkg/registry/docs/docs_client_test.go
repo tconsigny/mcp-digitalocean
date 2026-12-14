@@ -156,6 +156,8 @@ func TestResolveServiceSlug(t *testing.T) {
 		{"app platform", "app-platform"},
 		{"apps", "app-platform"},
 		{"gpu", "bare-metal-gpus"},
+		{"gpu droplets", "droplets"},
+		{"gpu-droplets", "droplets"},
 		{"vms", "droplets"},
 		{"dbaas", "databases"},
 		{"object storage", "spaces"},
@@ -413,4 +415,75 @@ func TestCleanMarkdown(t *testing.T) {
 			require.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestFilterByProduct_GPUDropletsAndBareMetal(t *testing.T) {
+	index := newDocsIndex([]DocsEntry{
+		{
+			Title:   "GPU Droplets",
+			URL:     "https://docs.digitalocean.com/products/gpu-droplets/",
+			Section: "GPU Droplets",
+		},
+		{
+			Title:   "How to Create GPU Droplets",
+			URL:     "https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
+			Section: "Droplets",
+		},
+		{
+			Title:   "Spot GPU Droplets Capacity",
+			URL:     "https://docs.digitalocean.com/products/droplets/details/spot-gpu-capacity/",
+			Section: "Droplets",
+		},
+		{
+			Title:   "GPU Droplets Support",
+			URL:     "https://docs.digitalocean.com/support/gpu-droplets/",
+			Section: "Support",
+		},
+		{
+			Title:   "How to Create a Droplet",
+			URL:     "https://docs.digitalocean.com/products/droplets/how-to/create/",
+			Section: "Droplets",
+		},
+		{
+			Title:   "Bare Metal GPUs",
+			URL:     "https://docs.digitalocean.com/products/bare-metal-gpus/",
+			Section: "Bare Metal GPUs",
+		},
+		{
+			Title:   "GPU Worker Nodes in DOKS",
+			URL:     "https://docs.digitalocean.com/products/kubernetes/how-to/gpu-worker-nodes/",
+			Section: "Kubernetes",
+		},
+	}, []string{"Bare Metal GPUs", "Droplets", "GPU Droplets", "Kubernetes", "Support"}, "llms-index.json")
+
+	urlsOf := func(idx *DocsIndex) []string {
+		out := make([]string, len(idx.Entries))
+		for i, e := range idx.Entries {
+			out[i] = e.URL
+		}
+		return out
+	}
+
+	for _, product := range []string{"gpu droplets", "GPU Droplets", "gpu-droplets"} {
+		filtered := filterByProduct(index, product)
+		require.ElementsMatch(t, []string{
+			"https://docs.digitalocean.com/products/gpu-droplets/",
+			"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
+			"https://docs.digitalocean.com/products/droplets/details/spot-gpu-capacity/",
+			"https://docs.digitalocean.com/support/gpu-droplets/",
+		}, urlsOf(filtered), "product=%q should return GPU Droplet docs without Bare Metal or non-GPU Droplets", product)
+	}
+
+	bareMetal := filterByProduct(index, "bare metal gpus")
+	require.Equal(t, []string{"https://docs.digitalocean.com/products/bare-metal-gpus/"}, urlsOf(bareMetal))
+
+	allGPU := filterByProduct(index, "gpu")
+	require.ElementsMatch(t, []string{
+		"https://docs.digitalocean.com/products/gpu-droplets/",
+		"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
+		"https://docs.digitalocean.com/products/droplets/details/spot-gpu-capacity/",
+		"https://docs.digitalocean.com/support/gpu-droplets/",
+		"https://docs.digitalocean.com/products/bare-metal-gpus/",
+		"https://docs.digitalocean.com/products/kubernetes/how-to/gpu-worker-nodes/",
+	}, urlsOf(allGPU), "product=gpu should span GPU Droplets, Bare Metal GPUs, and DOKS GPU docs")
 }

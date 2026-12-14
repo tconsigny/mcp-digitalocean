@@ -24,6 +24,10 @@ const (
 	// searchCacheMaxAge matches the docs-corpus cache lifetime; results only
 	// change when the published index does.
 	searchCacheMaxAge = 300
+
+	// exposedSearchHeaders lets browser clients read rate-limit policy and
+	// retry hints across origins.
+	exposedSearchHeaders = "RateLimit-Policy, Retry-After, RateLimit-Remaining, RateLimit-Reset"
 )
 
 var searchParams = map[string]struct{}{"q": {}, "limit": {}, "product": {}}
@@ -91,6 +95,7 @@ func (h *SearchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Public read-only content with no cookies or credentials, so any origin
 	// may read it.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Expose-Headers", exposedSearchHeaders)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	start := time.Now()
@@ -188,6 +193,7 @@ func (h *SearchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"product_filter", product != "",
 		"results", len(results),
 		"zero_results", len(results) == 0,
+		"search_index_source", index.Source,
 	)...)
 }
 

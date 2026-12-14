@@ -114,11 +114,12 @@ type clientBucket struct {
 // verdict is the outcome of spending one token, including which log lines
 // this request is responsible for.
 type verdict struct {
-	allowed    bool
-	retryAfter int
-	warn       bool
-	logReject  bool
-	rejected   int
+	allowed         bool
+	retryAfter      int
+	warn            bool
+	logReject       bool
+	rejected        int
+	evictedRejected int
 }
 
 type limiterShard struct {
@@ -199,12 +200,23 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 		}
 
 		v := rl.take(key)
+		if rl.cfg.Mode == RateLimitEnforce && usage != nil && v.evictedRejected > 0 {
+			attrs := []any{
+				"search_status", http.StatusTooManyRequests,
+				"search_error_id", "too_many_requests",
+			}
+			if v.evictedRejected > 1 {
+				attrs = append(attrs, "search_rejected_count", v.evictedRejected)
+			}
+			rl.logger.Info("docs search api", attrs...)
+		}
 		if v.warn {
 			rl.logger.Warn("docs search api: client over rate limit", "mode", string(rl.cfg.Mode), "client", key)
 		}
 		if !v.allowed && rl.cfg.Mode == RateLimitEnforce {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", "*")
+			h.Set("Access-Control-Expose-Headers", exposedSearchHeaders)
 			h.Set("Retry-After", strconv.Itoa(v.retryAfter))
 			h.Set("RateLimit-Remaining", "0")
 			h.Set("RateLimit-Reset", strconv.Itoa(v.retryAfter))
@@ -213,6 +225,9 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 				usage.logRejected(r, start, http.StatusTooManyRequests, "too_many_requests", v.rejected)
 			}
 			return
+		}
+		if rl.cfg.Mode == RateLimitEnforce && usage != nil && v.logReject {
+			usage.logRejected(r, start, http.StatusTooManyRequests, "too_many_requests", v.rejected)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -227,9 +242,17 @@ func (rl *rateLimiter) take(key string) verdict {
 	defer s.mu.Unlock()
 
 	now := rl.now()
-	b := rl.bucketLocked(s, key, now)
-	v := verdict{allowed: b.limiter.AllowN(now, 1)}
+	b, evicted := rl.bucketLocked(s, key, now)
+	v := verdict{allowed: b.limiter.AllowN(now, 1), evictedRejected: evicted}
 	if v.allowed {
+		// Flush trailing rejections once the cooldown has elapsed so a burst
+		// followed by normal traffic does not leave rejections unreported.
+		if b.pending > 0 && (b.lastRejectLog.IsZero() || now.Sub(b.lastRejectLog) >= rejectLogInterval) {
+			b.lastRejectLog = now
+			v.logReject = true
+			v.rejected = b.pending
+			b.pending = 0
+		}
 		return v
 	}
 	deficit := 1 - b.limiter.TokensAt(now)
@@ -248,26 +271,30 @@ func (rl *rateLimiter) take(key string) verdict {
 	return v
 }
 
-// bucketLocked returns the bucket for key, creating it if needed. A full
+// bucketLocked returns the bucket for key, creating it if needed, along with
+// any pending rejection counts carried by buckets swept or evicted. A full
 // shard drops idle buckets (at most once per IdleTTL/10, so a flood of new
 // clients does not rescan on every request) and otherwise evicts one
 // arbitrary bucket; both costs are bounded by the shard size, not the total.
-func (rl *rateLimiter) bucketLocked(s *limiterShard, key string, now time.Time) *clientBucket {
+func (rl *rateLimiter) bucketLocked(s *limiterShard, key string, now time.Time) (*clientBucket, int) {
 	if b, ok := s.clients[key]; ok {
 		b.lastSeen = now
-		return b
+		return b, 0
 	}
+	evicted := 0
 	if len(s.clients) >= rl.perShard {
 		if now.Sub(s.lastSweep) >= rl.cfg.IdleTTL/10 {
 			s.lastSweep = now
 			for k, b := range s.clients {
 				if now.Sub(b.lastSeen) > rl.cfg.IdleTTL {
+					evicted += b.pending
 					delete(s.clients, k)
 				}
 			}
 		}
 		if len(s.clients) >= rl.perShard {
-			for k := range s.clients {
+			for k, b := range s.clients {
+				evicted += b.pending
 				delete(s.clients, k)
 				break
 			}
@@ -275,7 +302,7 @@ func (rl *rateLimiter) bucketLocked(s *limiterShard, key string, now time.Time) 
 	}
 	b := &clientBucket{limiter: rate.NewLimiter(rate.Limit(rl.cfg.RPS), rl.cfg.Burst), lastSeen: now}
 	s.clients[key] = b
-	return b
+	return b, evicted
 }
 
 func (rl *rateLimiter) size() int {

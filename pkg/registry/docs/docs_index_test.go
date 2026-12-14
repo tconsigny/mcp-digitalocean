@@ -324,6 +324,15 @@ func TestGetDocsIndex_FallsBackToLlmsTxt(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "llms.txt", index.Source)
 			require.Len(t, index.Entries, 1)
+
+			// Fallback index must expire on the short retry TTL rather than
+			// holding the trimmed root index for the full 1-hour indexCacheTTL.
+			client.cache.mu.RLock()
+			expiresAt := client.cache.store["docsIndex"].expiresAt
+			client.cache.mu.RUnlock()
+			remaining := time.Until(expiresAt)
+			require.Greater(t, remaining, time.Duration(0))
+			require.LessOrEqual(t, remaining, fallbackIndexCacheTTL)
 		})
 	}
 }

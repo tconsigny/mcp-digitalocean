@@ -26,9 +26,10 @@ const (
 	llmsIndexPath = "/llms-index.json"
 	userAgent     = "mcp-digitalocean-docs/1.0"
 
-	indexCacheTTL    = 1 * time.Hour
-	pageCacheTTL     = 30 * time.Minute
-	negativeCacheTTL = 10 * time.Minute
+	indexCacheTTL         = 1 * time.Hour
+	fallbackIndexCacheTTL = 5 * time.Minute
+	pageCacheTTL          = 30 * time.Minute
+	negativeCacheTTL      = 10 * time.Minute
 
 	maxResponseSize = 10 * 1024 * 1024 // 10 MB
 	maxCacheEntries = 256
@@ -460,7 +461,13 @@ func (d *DocsClient) GetDocsIndex() (*DocsIndex, error) {
 			}
 			return nil, err
 		}
-		d.cache.set("docsIndex", index, indexCacheTTL)
+		ttl := indexCacheTTL
+		if index.Source != "llms-index.json" {
+			// Retry llms-index.json quickly after a cold-start fallback to the
+			// trimmed root llms.txt so search recovers full coverage promptly.
+			ttl = fallbackIndexCacheTTL
+		}
+		d.cache.set("docsIndex", index, ttl)
 		d.staleIndex.Store(index)
 		return index, nil
 	})
@@ -788,6 +795,35 @@ func rankEntries(results []scoredEntry) []DocsEntry {
 	return entries
 }
 
+// isGPUDropletsEntry reports whether entry belongs to GPU Droplets docs,
+// which span the GPU Droplets hub page, GPU guides under /products/droplets/,
+// and GPU Droplets support/telemetry pages (distinct from Bare Metal GPUs).
+func isGPUDropletsEntry(section, path string) bool {
+	if section == "gpu droplets" {
+		return true
+	}
+	if strings.Contains(path, "/gpu-droplets") || strings.Contains(path, "-gpu-droplets") {
+		return true
+	}
+	return strings.Contains(path, "/products/droplets/") && strings.Contains(path, "gpu")
+}
+
+func matchesExactProduct(entry DocsEntry, want, alias, slug string) bool {
+	section := normalizeFacet(entry.Section)
+	path := urlPathLower(entry.URL)
+	switch want {
+	case "gpu droplets":
+		return isGPUDropletsEntry(section, path)
+	case "gpu", "gpus":
+		return section == "bare metal gpus" ||
+			strings.Contains(path, "/bare-metal-gpus/") ||
+			isGPUDropletsEntry(section, path) ||
+			(strings.Contains(path, "/products/kubernetes/") && strings.Contains(path, "gpu"))
+	default:
+		return section == want || section == alias || strings.Contains(path, slug)
+	}
+}
+
 // filterByProduct prefers exact product names, aliases, and URL slugs.
 // Token matches are used only when no exact identity matches.
 func filterByProduct(index *DocsIndex, product string) *DocsIndex {
@@ -801,8 +837,7 @@ func filterByProduct(index *DocsIndex, product string) *DocsIndex {
 	exact := make([]bool, len(index.Entries))
 	hasExact := false
 	for i, entry := range index.Entries {
-		section := normalizeFacet(entry.Section)
-		exact[i] = section == want || section == alias || strings.Contains(urlPathLower(entry.URL), slug)
+		exact[i] = matchesExactProduct(entry, want, alias, slug)
 		hasExact = hasExact || exact[i]
 	}
 	terms := fieldTerms(want)
@@ -1412,7 +1447,8 @@ var serviceAliases = map[string]string{
 	"dedicated-inference":  "inference",
 	"gpu":                  "bare-metal-gpus",
 	"bare metal":           "bare-metal-gpus",
-	"gpu droplets":         "bare-metal-gpus",
+	"gpu droplets":         "droplets",
+	"gpu-droplets":         "droplets",
 	"inference":            "inference",
 	"inference hub":        "inference",
 	"cspm":                 "cspm",

@@ -22,6 +22,7 @@ var quietLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func searchTestIndex() *DocsIndex {
 	return &DocsIndex{
+		Source: "llms-index.json",
 		Entries: []DocsEntry{
 			{
 				Title:        "How to Create a Droplet",
@@ -71,6 +72,7 @@ func TestSearchHandler_Results(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
 	require.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
+	require.Equal(t, exposedSearchHeaders, rec.Header().Get("Access-Control-Expose-Headers"))
 	require.Contains(t, rec.Header().Get("Cache-Control"), "public")
 
 	results := body["results"].([]any)
@@ -251,6 +253,7 @@ func TestRateLimit_EnforceReturns429AfterBurst(t *testing.T) {
 	require.Equal(t, "0", rec.Header().Get("RateLimit-Remaining"))
 	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	require.Equal(t, "*", rec.Header().Get("Access-Control-Allow-Origin"))
+	require.Equal(t, exposedSearchHeaders, rec.Header().Get("Access-Control-Expose-Headers"))
 	require.Contains(t, rec.Body.String(), "too_many_requests")
 	require.Contains(t, rec.Body.String(), "docs-corpus.jsonl")
 
@@ -350,6 +353,10 @@ func TestRateLimit_LogsAreBoundedUnderFlood(t *testing.T) {
 	for i := 0; i < 10_000; i++ { // 1,000 rps for 10 seconds
 		now = now.Add(time.Millisecond)
 		v := rl.take("a")
+		if v.logReject {
+			rejectLines++
+			counted += v.rejected
+		}
 		if v.allowed {
 			continue
 		}
@@ -357,15 +364,87 @@ func TestRateLimit_LogsAreBoundedUnderFlood(t *testing.T) {
 		if v.warn {
 			warns++
 		}
-		if v.logReject {
-			rejectLines++
-			counted += v.rejected
-		}
 	}
 	require.Greater(t, denied, 8_000)
 	require.LessOrEqual(t, warns, 1, "one warning per warnInterval")
 	require.LessOrEqual(t, rejectLines, 2, "one usage line per rejectLogInterval")
 	require.Equal(t, denied, counted+rejectLinesPending(rl, "a"), "every rejection is in a written count or still pending")
+}
+
+func TestRateLimit_FlushesPendingOnNextAllowedAfterCooldown(t *testing.T) {
+	rl := newRateLimiter(RateLimitConfig{Mode: RateLimitEnforce, RPS: 1, Burst: 1, TrustedIPHeader: cfIP}, quietLogger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+
+	// Consume the burst, then trigger 4 denials inside rejectLogInterval:
+	// the first logs immediately (1), the next three stay pending (3).
+	require.True(t, rl.take("a").allowed)
+	v := rl.take("a")
+	require.False(t, v.allowed)
+	require.True(t, v.logReject)
+	require.Equal(t, 1, v.rejected)
+
+	for range 3 {
+		v = rl.take("a")
+		require.False(t, v.allowed)
+		require.False(t, v.logReject)
+	}
+	require.Equal(t, 3, rejectLinesPending(rl, "a"))
+
+	// An allowed request inside the cooldown does not flush yet.
+	now = now.Add(2 * time.Second)
+	v = rl.take("a")
+	require.True(t, v.allowed)
+	require.False(t, v.logReject)
+	require.Equal(t, 3, rejectLinesPending(rl, "a"))
+
+	// After rejectLogInterval, an allowed request flushes the trailing count.
+	now = now.Add(rejectLogInterval)
+	v = rl.take("a")
+	require.True(t, v.allowed)
+	require.True(t, v.logReject)
+	require.Equal(t, 3, v.rejected)
+	require.Equal(t, 0, rejectLinesPending(rl, "a"))
+}
+
+func TestRateLimit_FlushesPendingOnEviction(t *testing.T) {
+	rl := newRateLimiter(RateLimitConfig{
+		Mode:            RateLimitEnforce,
+		RPS:             1,
+		Burst:           1,
+		MaxClients:      limiterShards, // 1 bucket per shard
+		IdleTTL:         time.Minute,
+		TrustedIPHeader: cfIP,
+	}, quietLogger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+
+	// Accumulate 4 pending rejections on client "a" (1 logged + 4 pending).
+	require.True(t, rl.take("a").allowed)
+	require.True(t, rl.take("a").logReject)
+	for range 4 {
+		v := rl.take("a")
+		require.False(t, v.allowed)
+		require.False(t, v.logReject)
+	}
+	require.Equal(t, 4, rejectLinesPending(rl, "a"))
+
+	// Find another key that hashes to the same shard as "a" so inserting it
+	// forces eviction of "a" and flushes its 4 pending rejections.
+	targetShard := maphash.String(rl.seed, "a") % limiterShards
+	var other string
+	for i := 0; i < 10_000; i++ {
+		cand := "peer-" + strconv.Itoa(i)
+		if maphash.String(rl.seed, cand)%limiterShards == targetShard {
+			other = cand
+			break
+		}
+	}
+	require.NotEmpty(t, other)
+
+	v := rl.take(other)
+	require.True(t, v.allowed)
+	require.Equal(t, 4, v.evictedRejected, "evicting a bucket with pending rejections must surface them")
 }
 
 func rejectLinesPending(rl *rateLimiter, key string) int {

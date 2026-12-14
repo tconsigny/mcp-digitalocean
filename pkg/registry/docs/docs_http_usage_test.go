@@ -3,9 +3,11 @@ package docs
 import (
 	"bytes"
 	"encoding/json"
+	"hash/maphash"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -128,6 +130,7 @@ func TestSearchHandler_UsageLogCarriesClientFields(t *testing.T) {
 	require.Equal(t, "curl/8.7.1", l["search_user_agent"])
 	require.Len(t, l["search_client_id"], clientIDHexLen)
 	require.Equal(t, false, l["zero_results"])
+	require.Equal(t, "llms-index.json", l["search_index_source"])
 	require.NotContains(t, buf.String(), "203.0.113.7", "raw IPs stay out of usage logs")
 	require.NotContains(t, buf.String(), "sk-secret", "query text stays out of logs")
 }
@@ -179,4 +182,143 @@ func TestRateLimit_EnforceLogsRejectedRequests(t *testing.T) {
 	require.EqualValues(t, http.StatusOK, logs[0]["search_status"])
 	require.EqualValues(t, http.StatusTooManyRequests, logs[1]["search_status"])
 	require.Equal(t, "too_many_requests", logs[1]["search_error_id"])
+}
+
+func TestRateLimit_ShadowModeDoesNotLog429Usage(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := NewMockDocsService(ctrl)
+	m.EXPECT().GetDocsIndex().Return(searchTestIndex(), nil).AnyTimes()
+	m.EXPECT().ContentExcerpts(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string]string{}).AnyTimes()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	rl := newRateLimiter(RateLimitConfig{Mode: RateLimitShadow, RPS: 1, Burst: 1, TrustedIPHeader: cfIP}, logger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+	h := rl.wrap(newSearchHandler(m, logger))
+
+	hitReq := func() {
+		req := httptest.NewRequest(http.MethodGet, "/v1/search?q=droplet", nil)
+		req.Header.Set(cfIP, "203.0.113.7")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+
+	// Burst past limit, then advance past rejectLogInterval and send an allowed request.
+	hitReq()
+	hitReq()
+	hitReq()
+	now = now.Add(rejectLogInterval + time.Second)
+	hitReq()
+
+	for _, l := range usageLogs(t, &buf) {
+		require.EqualValues(t, http.StatusOK, l["search_status"], "shadow mode must not log synthetic 429 usage lines")
+	}
+}
+
+func TestRateLimit_EnforceFlushesTrailingPendingInUsageLog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := NewMockDocsService(ctrl)
+	m.EXPECT().GetDocsIndex().Return(searchTestIndex(), nil).AnyTimes()
+	m.EXPECT().ContentExcerpts(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string]string{}).AnyTimes()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	rl := newRateLimiter(RateLimitConfig{Mode: RateLimitEnforce, RPS: 1, Burst: 1, TrustedIPHeader: cfIP}, logger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+	h := rl.wrap(newSearchHandler(m, logger))
+
+	send := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/search?q=droplet", nil)
+		req.Header.Set(cfIP, "203.0.113.7")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	require.Equal(t, http.StatusOK, send())
+	for range 4 {
+		require.Equal(t, http.StatusTooManyRequests, send())
+	}
+	// After cooldown, an allowed request flushes the 3 trailing rejections.
+	now = now.Add(rejectLogInterval + time.Second)
+	require.Equal(t, http.StatusOK, send())
+
+	var total429 int
+	for _, l := range usageLogs(t, &buf) {
+		if l["search_status"] == float64(http.StatusTooManyRequests) {
+			if c, ok := l["search_rejected_count"].(float64); ok {
+				total429 += int(c)
+			} else {
+				total429++
+			}
+		}
+	}
+	require.Equal(t, 4, total429, "all 4 rejected requests should be accounted for across usage logs")
+}
+
+func TestRateLimit_EnforceLogsEvictedPendingInUsageLog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := NewMockDocsService(ctrl)
+	m.EXPECT().GetDocsIndex().Return(searchTestIndex(), nil).AnyTimes()
+	m.EXPECT().ContentExcerpts(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string]string{}).AnyTimes()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	rl := newRateLimiter(RateLimitConfig{
+		Mode:            RateLimitEnforce,
+		RPS:             1,
+		Burst:           1,
+		MaxClients:      limiterShards, // 1 bucket per shard
+		IdleTTL:         time.Minute,
+		TrustedIPHeader: cfIP,
+	}, logger)
+	now := time.Unix(1_700_000_000, 0)
+	rl.now = func() time.Time { return now }
+	h := rl.wrap(newSearchHandler(m, logger))
+
+	sendFrom := func(ip string) int {
+		req := httptest.NewRequest(http.MethodGet, "/v1/search?q=droplet", nil)
+		req.Header.Set(cfIP, ip)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	firstIP := "203.0.113.7"
+	require.Equal(t, http.StatusOK, sendFrom(firstIP))
+	for range 4 {
+		require.Equal(t, http.StatusTooManyRequests, sendFrom(firstIP))
+	}
+
+	// Find another IP that hashes to firstIP's shard to trigger deterministic eviction.
+	targetShard := maphash.String(rl.seed, firstIP) % limiterShards
+	var peerIP string
+	for i := 1; i <= 254; i++ {
+		for j := 1; j <= 254 && peerIP == ""; j++ {
+			cand := "198.51." + strconv.Itoa(i) + "." + strconv.Itoa(j)
+			if maphash.String(rl.seed, cand)%limiterShards == targetShard {
+				peerIP = cand
+			}
+		}
+		if peerIP != "" {
+			break
+		}
+	}
+	require.NotEmpty(t, peerIP)
+	require.Equal(t, http.StatusOK, sendFrom(peerIP))
+
+	var total429 int
+	for _, l := range usageLogs(t, &buf) {
+		if l["search_status"] == float64(http.StatusTooManyRequests) {
+			if c, ok := l["search_rejected_count"].(float64); ok {
+				total429 += int(c)
+			} else {
+				total429++
+			}
+		}
+	}
+	require.Equal(t, 4, total429, "evicting a bucket with pending 429s must flush them into usage logs")
 }
