@@ -311,8 +311,12 @@ func TestRateLimit_EnforceLogsEvictedPendingInUsageLog(t *testing.T) {
 	require.Equal(t, http.StatusOK, sendFrom(peerIP))
 
 	var total429 int
+	var sawEvictFlush bool
 	for _, l := range usageLogs(t, &buf) {
 		if l["search_status"] == float64(http.StatusTooManyRequests) {
+			if l["search_rejected_flush"] == "evict" {
+				sawEvictFlush = true
+			}
 			if c, ok := l["search_rejected_count"].(float64); ok {
 				total429 += int(c)
 			} else {
@@ -320,6 +324,7 @@ func TestRateLimit_EnforceLogsEvictedPendingInUsageLog(t *testing.T) {
 			}
 		}
 	}
+	require.True(t, sawEvictFlush, "eviction flush log must carry search_rejected_flush=evict")
 	require.Equal(t, 4, total429, "evicting a bucket with pending 429s must flush them into usage logs")
 }
 
@@ -375,9 +380,13 @@ func TestRateLimit_EnforceLogsPeriodicSweepPendingInUsageLog(t *testing.T) {
 	require.Equal(t, http.StatusOK, sendFrom(peerIP))
 
 	var total429 int
+	var sawSweepFlush bool
 	for _, l := range usageLogs(t, &buf) {
 		if l["search_status"] == float64(http.StatusTooManyRequests) {
 			require.Contains(t, l, "duration_ms")
+			if l["search_rejected_flush"] == "sweep" {
+				sawSweepFlush = true
+			}
 			if c, ok := l["search_rejected_count"].(float64); ok {
 				total429 += int(c)
 			} else {
@@ -385,5 +394,6 @@ func TestRateLimit_EnforceLogsPeriodicSweepPendingInUsageLog(t *testing.T) {
 			}
 		}
 	}
+	require.True(t, sawSweepFlush, "sweep flush log must carry search_rejected_flush=sweep")
 	require.Equal(t, 110, total429, "all 110 rejected requests must be logged after the periodic sweep")
 }

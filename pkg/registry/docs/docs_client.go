@@ -503,8 +503,78 @@ func (d *DocsClient) loadIndex() (*DocsIndex, error) {
 	return index, nil
 }
 
+// sectionFromDocURL derives a readable documentation subsection heading from a
+// page URL when synthesizing a service index from llms-index.json (where
+// entry.Section holds the top-level product name rather than an llms.txt
+// subsection heading).
+func sectionFromDocURL(entry DocsEntry) string {
+	path := urlPathLower(entry.URL)
+	switch {
+	case strings.Contains(path, "/getting-started/"):
+		return "Getting Started"
+	case strings.Contains(path, "/how-to/"):
+		return "How-Tos"
+	case strings.Contains(path, "/concepts/"):
+		return "Concepts"
+	case strings.Contains(path, "/details/"):
+		return "Details"
+	case strings.Contains(path, "/reference/"):
+		return "Reference"
+	case strings.Contains(path, "/tutorials/"):
+		return "Tutorials"
+	case strings.Contains(path, "/support-articles/") || strings.Contains(path, "/support/"):
+		return "Support"
+	default:
+		if entry.Section != "" {
+			return entry.Section
+		}
+		return "General"
+	}
+}
+
+func withURLSections(index *DocsIndex) *DocsIndex {
+	if index == nil {
+		return nil
+	}
+	out := &DocsIndex{
+		Entries:   make([]DocsEntry, len(index.Entries)),
+		Source:    index.Source,
+		FetchedAt: index.FetchedAt,
+	}
+	seen := make(map[string]struct{})
+	for i, e := range index.Entries {
+		e.Section = sectionFromDocURL(e)
+		out.Entries[i] = e
+		if _, ok := seen[e.Section]; !ok {
+			seen[e.Section] = struct{}{}
+			out.Sections = append(out.Sections, e.Section)
+		}
+	}
+	sort.Strings(out.Sections)
+	return out
+}
+
 // GetServiceIndex fetches the llms.txt for a specific service.
 func (d *DocsClient) GetServiceIndex(service string) (*DocsIndex, error) {
+	want := normalizeFacet(service)
+	if want == "gpu" || want == "gpus" {
+		const cacheKey = "serviceIndex:gpu"
+		if cached, ok := d.cache.get(cacheKey); ok {
+			if cached == nil {
+				return nil, nil
+			}
+			return cached.(*DocsIndex), nil
+		}
+		if mainIndex, err := d.GetDocsIndex(); err == nil && mainIndex != nil && mainIndex.Source == "llms-index.json" {
+			filtered := withURLSections(filterByProduct(mainIndex, "gpu"))
+			if len(filtered.Entries) > 0 {
+				d.cache.set(cacheKey, filtered, indexCacheTTL)
+				return filtered, nil
+			}
+		}
+		return d.GetServiceIndex("bare-metal-gpus")
+	}
+
 	slug := resolveServiceSlug(service)
 	if !validServiceSlug(slug) {
 		return nil, nil
@@ -519,14 +589,10 @@ func (d *DocsClient) GetServiceIndex(service string) (*DocsIndex, error) {
 	}
 
 	if slug == "gpu-droplets" {
-		if mainIndex, err := d.GetDocsIndex(); err == nil && mainIndex != nil {
-			filtered := filterByProduct(mainIndex, "gpu droplets")
+		if mainIndex, err := d.GetDocsIndex(); err == nil && mainIndex != nil && mainIndex.Source == "llms-index.json" {
+			filtered := withURLSections(filterByProduct(mainIndex, "gpu droplets"))
 			if len(filtered.Entries) > 0 {
-				ttl := indexCacheTTL
-				if filtered.Source != "llms-index.json" {
-					ttl = fallbackIndexCacheTTL
-				}
-				d.cache.set(cacheKey, filtered, ttl)
+				d.cache.set(cacheKey, filtered, indexCacheTTL)
 				return filtered, nil
 			}
 		}
@@ -1505,6 +1571,11 @@ func resolveServiceSlug(service string) string {
 	lower := strings.ToLower(strings.TrimSpace(service))
 	if slug, ok := serviceAliases[lower]; ok {
 		return slug
+	}
+	if normalized := normalizeFacet(service); normalized != "" {
+		if slug, ok := serviceAliases[normalized]; ok {
+			return slug
+		}
 	}
 	return strings.ReplaceAll(lower, " ", "-")
 }

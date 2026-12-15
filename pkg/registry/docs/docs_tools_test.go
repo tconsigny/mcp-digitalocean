@@ -360,6 +360,48 @@ func TestFindDocsForService_BoundsSectionsAndPagination(t *testing.T) {
 		require.NotContains(t, text, "### Kubernetes How-Tos")
 	})
 
+	t.Run("section filter matches singular how-to variants against How-Tos", func(t *testing.T) {
+		for _, filter := range []string{"how-to", "How To", "howto", "howtos", "How-Tos"} {
+			mock := NewMockDocsService(ctrl)
+			mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+			tool := setupDocsToolWithMock(mock)
+			resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Section": filter, "Limit": float64(5)}},
+			})
+			require.NoError(t, err, "filter=%q", filter)
+			require.False(t, resp.IsError, "filter=%q", filter)
+
+			text := resp.Content[0].(mcp.TextContent).Text
+			require.Contains(t, text, "### Kubernetes How-Tos", "filter=%q", filter)
+			require.NotContains(t, text, "No section matching", "filter=%q", filter)
+		}
+	})
+
+	t.Run("limit coercion clamps bounds and defaults zero", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			limit   float64
+			wantHdr string
+		}{
+			{"zero defaults to 30", 0, "showing 1-30 of 45 pages"},
+			{"above 50 clamps to 50", 99, "(45 pages):"},
+			{"fractional truncates", 2.7, "showing 1-2 of 45 pages"},
+		}
+		for _, tc := range cases {
+			mock := NewMockDocsService(ctrl)
+			mock.EXPECT().GetServiceIndex("kubernetes").Return(largeIndex, nil)
+
+			tool := setupDocsToolWithMock(mock)
+			resp, err := tool.findDocsForService(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Arguments: map[string]any{"Service": "kubernetes", "Limit": tc.limit}},
+			})
+			require.NoError(t, err, tc.name)
+			require.False(t, resp.IsError, tc.name)
+			require.Contains(t, resp.Content[0].(mcp.TextContent).Text, tc.wantHdr, tc.name)
+		}
+	})
+
 	t.Run("exact section match wins over broader token match", func(t *testing.T) {
 		netIndex := &DocsIndex{
 			Entries: []DocsEntry{

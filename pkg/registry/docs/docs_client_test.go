@@ -532,24 +532,94 @@ func TestGetServiceIndex_GPUDroplets(t *testing.T) {
 		"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
 		"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
 	}, []string{idx.Entries[0].URL, idx.Entries[1].URL})
+	require.ElementsMatch(t, []string{"How-Tos", "Concepts"}, idx.Sections)
+
+	allGPU, err := client.GetServiceIndex("gpu")
+	require.NoError(t, err)
+	require.NotNil(t, allGPU)
+	require.Len(t, allGPU.Entries, 3)
+	require.ElementsMatch(t, []string{
+		"https://docs.digitalocean.com/products/droplets/how-to/gpu/create/",
+		"https://docs.digitalocean.com/products/droplets/concepts/spot-vs-on-demand/",
+		"https://docs.digitalocean.com/products/bare-metal-gpus/",
+	}, []string{allGPU.Entries[0].URL, allGPU.Entries[1].URL, allGPU.Entries[2].URL})
 }
 
-func TestFindQuickstart_GPUDroplets(t *testing.T) {
-	gpuSetup := "# Recommended Drivers and Software for GPU Droplets\n\n" + strings.Repeat("Install NVIDIA drivers and CUDA toolkit. ", 5)
-	cpuQuickstart := "# Droplet Quickstart\n\n" + strings.Repeat("Create a standard Droplet. ", 5)
+func TestGetServiceIndex_GPUDropletsFallsBackToDropletsWhenMainIndexIsLlmsTxt(t *testing.T) {
+	rootLlms := "# DigitalOcean Docs\n\n## Products\n- [Droplets](https://docs.digitalocean.com/products/droplets/index.html.md): Virtual machines\n"
+	dropletsLlms := "# Droplets\n\n## How-Tos\n- [How to Create GPU Droplets](https://docs.digitalocean.com/products/droplets/how-to/gpu/create/index.html.md): Create a GPU Droplet\n- [How to Create a Droplet](https://docs.digitalocean.com/products/droplets/how-to/create/index.html.md): Create a Linux VM\n"
 	client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/products/droplets/getting-started/recommended-gpu-setup/index.html.md":
-			_, _ = w.Write([]byte(gpuSetup))
-		case "/products/droplets/getting-started/quickstart/index.html.md":
-			_, _ = w.Write([]byte(cpuQuickstart))
+		case llmsTxtPath:
+			_, _ = w.Write([]byte(rootLlms))
+		case "/products/droplets/llms.txt":
+			_, _ = w.Write([]byte(dropletsLlms))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 
-	pageURL, content, err := client.FindQuickstart("gpu droplets")
+	idx, err := client.GetServiceIndex("gpu droplets")
 	require.NoError(t, err)
-	require.Equal(t, "https://docs.digitalocean.com/products/droplets/getting-started/recommended-gpu-setup/", pageURL)
-	require.Contains(t, content, "GPU Droplets")
+	require.NotNil(t, idx)
+	require.Len(t, idx.Entries, 1)
+	require.Equal(t, "https://docs.digitalocean.com/products/droplets/how-to/gpu/create/index.html.md", idx.Entries[0].URL)
+}
+
+func TestResolveServiceSlug_NormalizedAliases(t *testing.T) {
+	require.Equal(t, "gpu-droplets", resolveServiceSlug("GPU  Droplets"))
+	require.Equal(t, "gpu-droplets", resolveServiceSlug("gpu_droplets"))
+	require.Equal(t, "networking/vpc", resolveServiceSlug("networking/vpc"))
+}
+
+func TestFindQuickstart_GPUDroplets(t *testing.T) {
+	gpuSetup := "# Recommended Drivers and Software for GPU Droplets\n\n" + strings.Repeat("Install NVIDIA drivers and CUDA toolkit. ", 5)
+	gpuCreate := "# How to Create GPU Droplets\n\n" + strings.Repeat("Provision an NVIDIA H100 GPU Droplet. ", 5)
+	cpuQuickstart := "# Droplet Quickstart\n\n" + strings.Repeat("Create a standard Droplet. ", 5)
+
+	t.Run("primary GPU setup quickstart", func(t *testing.T) {
+		client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/products/droplets/getting-started/recommended-gpu-setup/index.html.md":
+				_, _ = w.Write([]byte(gpuSetup))
+			case "/products/droplets/getting-started/quickstart/index.html.md":
+				_, _ = w.Write([]byte(cpuQuickstart))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		pageURL, content, err := client.FindQuickstart("gpu droplets")
+		require.NoError(t, err)
+		require.Equal(t, "https://docs.digitalocean.com/products/droplets/getting-started/recommended-gpu-setup/", pageURL)
+		require.Contains(t, content, "GPU Droplets")
+	})
+
+	t.Run("secondary GPU create pattern", func(t *testing.T) {
+		client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/products/droplets/how-to/gpu/create/index.html.md" {
+				_, _ = w.Write([]byte(gpuCreate))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+
+		pageURL, content, err := client.FindQuickstart("gpu droplets")
+		require.NoError(t, err)
+		require.Equal(t, "https://docs.digitalocean.com/products/droplets/how-to/gpu/create/", pageURL)
+		require.Contains(t, content, "GPU Droplet")
+	})
+
+	t.Run("does not fall back to CPU Droplets quickstart", func(t *testing.T) {
+		client := newHandlerClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/products/droplets/getting-started/quickstart/index.html.md" {
+				_, _ = w.Write([]byte(cpuQuickstart))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+
+		_, _, err := client.FindQuickstart("gpu droplets")
+		require.Error(t, err)
+	})
 }

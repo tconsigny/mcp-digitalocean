@@ -119,6 +119,7 @@ type verdict struct {
 	warn            bool
 	logReject       bool
 	rejected        int
+	sweepRejected   int
 	evictedRejected int
 }
 
@@ -200,16 +201,13 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 		}
 
 		v := rl.take(key)
-		if rl.cfg.Mode == RateLimitEnforce && usage != nil && v.evictedRejected > 0 {
-			attrs := []any{
-				"search_status", http.StatusTooManyRequests,
-				"search_error_id", "too_many_requests",
-				"duration_ms", int64(0),
+		if rl.cfg.Mode == RateLimitEnforce && usage != nil {
+			if v.sweepRejected > 0 {
+				rl.logFlushedRejections("sweep", v.sweepRejected)
 			}
-			if v.evictedRejected > 1 {
-				attrs = append(attrs, "search_rejected_count", v.evictedRejected)
+			if v.evictedRejected > 0 {
+				rl.logFlushedRejections("evict", v.evictedRejected)
 			}
-			rl.logger.Info("docs search api", attrs...)
 		}
 		if v.warn {
 			rl.logger.Warn("docs search api: client over rate limit", "mode", string(rl.cfg.Mode), "client", key)
@@ -234,6 +232,22 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 	})
 }
 
+// logFlushedRejections emits an aggregate 429 usage line for rejections
+// flushed by a shard sweep or capacity eviction. These lines can span multiple
+// clients, so they carry search_rejected_flush instead of per-client fields.
+func (rl *rateLimiter) logFlushedRejections(reason string, count int) {
+	attrs := []any{
+		"search_status", http.StatusTooManyRequests,
+		"search_error_id", "too_many_requests",
+		"search_rejected_flush", reason,
+		"duration_ms", int64(0),
+	}
+	if count > 1 {
+		attrs = append(attrs, "search_rejected_count", count)
+	}
+	rl.logger.Info("docs search api", attrs...)
+}
+
 // take spends one token for key and reports whether the request is within
 // budget, the whole seconds until the next token, and which rate-limit log
 // lines this request should write (see rejectLogInterval).
@@ -245,7 +259,11 @@ func (rl *rateLimiter) take(key string) verdict {
 	now := rl.now()
 	flushed := rl.sweepShardLocked(s, key, now)
 	b, evicted := rl.bucketLocked(s, key, now)
-	v := verdict{allowed: b.limiter.AllowN(now, 1), evictedRejected: flushed + evicted}
+	v := verdict{
+		allowed:         b.limiter.AllowN(now, 1),
+		sweepRejected:   flushed,
+		evictedRejected: evicted,
+	}
 	if v.allowed {
 		// Flush trailing rejections once the cooldown has elapsed so a burst
 		// followed by normal traffic does not leave rejections unreported.
@@ -287,7 +305,8 @@ func (rl *rateLimiter) sweepShardLocked(s *limiterShard, excludeKey string, now 
 		s.lastSweep = now
 		return 0
 	}
-	if now.Sub(s.lastSweep) < rl.cfg.IdleTTL/10 {
+	sweepInterval := max(rl.cfg.IdleTTL/10, time.Second)
+	if now.Sub(s.lastSweep) < sweepInterval {
 		return 0
 	}
 	s.lastSweep = now

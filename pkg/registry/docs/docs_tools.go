@@ -245,19 +245,40 @@ func entrySection(e DocsEntry) string {
 	return e.Section
 }
 
+// canonicalizeSectionFacet normalizes common spelling variants in section
+// names and filters (such as "How-Tos", "how-to", "How To", and "howto") so
+// callers using singular or unhyphenated forms match plural section headings.
+func canonicalizeSectionFacet(s string) string {
+	fields := strings.Fields(normalizeFacet(s))
+	out := make([]string, 0, len(fields))
+	for i := 0; i < len(fields); i++ {
+		if fields[i] == "howto" || fields[i] == "howtos" {
+			out = append(out, "how", "to")
+			continue
+		}
+		if fields[i] == "how" && i+1 < len(fields) && (fields[i+1] == "to" || fields[i+1] == "tos") {
+			out = append(out, "how", "to")
+			i++
+			continue
+		}
+		out = append(out, fields[i])
+	}
+	return strings.Join(out, " ")
+}
+
 // matchSections filters section names against a caller-supplied Section filter.
 // Exact normalized matches win so a short name like "VPC" does not also match
 // "VPC Peering"; otherwise every query term must match a token of the section
 // name (exact, light-stemmed, or 4+ character prefix). Punctuation-only input
 // matches nothing.
 func matchSections(sections []string, filter string) []string {
-	want := normalizeFacet(filter)
+	want := canonicalizeSectionFacet(filter)
 	if want == "" {
 		return nil
 	}
 	var exact []string
 	for _, sec := range sections {
-		if normalizeFacet(sec) == want {
+		if canonicalizeSectionFacet(sec) == want {
 			exact = append(exact, sec)
 		}
 	}
@@ -267,7 +288,7 @@ func matchSections(sections []string, filter string) []string {
 	terms := fieldTerms(want)
 	var matched []string
 	for _, sec := range sections {
-		secTokens := fieldTerms(normalizeFacet(sec))
+		secTokens := fieldTerms(canonicalizeSectionFacet(sec))
 		ok := true
 		for _, term := range terms {
 			if !term.matchesTokens(secTokens) {
@@ -318,10 +339,8 @@ func (d *DocsTool) findDocsForService(_ context.Context, req mcp.CallToolRequest
 	sectionFilter, _ := args["Section"].(string)
 	sectionFilter = strings.TrimSpace(sectionFilter)
 
-	slug := resolveServiceSlug(service)
-
-	// Try service-specific llms.txt first
-	serviceIndex, err := d.client.GetServiceIndex(slug)
+	// Try service-specific llms.txt (or multi-path GPU index) first.
+	serviceIndex, err := d.client.GetServiceIndex(service)
 	if err == nil && serviceIndex != nil && len(serviceIndex.Entries) > 0 {
 		sectionEntries := make(map[string][]DocsEntry)
 		sectionCounts := make(map[string]int)

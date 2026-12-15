@@ -482,19 +482,64 @@ func TestRateLimit_PeriodicSweepFlushesPendingWithoutFullShard(t *testing.T) {
 	}
 	require.NotEmpty(t, peer)
 
-	// Advance past IdleTTL/10 (1m) and let peer hit the shard: pending 109 must flush.
+	// Advance past IdleTTL/10 (1m) and let peer hit the shard: pending 109 must flush via sweep.
 	now = now.Add(time.Minute + time.Second)
 	v := rl.take(peer)
 	require.True(t, v.allowed)
-	require.Equal(t, 109, v.evictedRejected, "periodic shard sweep must flush pending rejections on non-full shards")
+	require.Equal(t, 109, v.sweepRejected, "periodic shard sweep must flush pending rejections on non-full shards")
+	require.Equal(t, 0, v.evictedRejected)
+	require.Equal(t, 0, rejectLinesPending(rl, "a"))
+
+	// Active client "a" with pending rejections must be skipped by the sweep
+	// and flushed once via its own next allowed request (no double-count).
+	for range 5 {
+		_ = rl.take("a")
+	}
+	require.Greater(t, rejectLinesPending(rl, "a"), 0)
+	pendingBefore := rejectLinesPending(rl, "a")
+	now = now.Add(time.Minute + time.Second)
+	v = rl.take("a")
+	require.True(t, v.allowed)
+	require.Equal(t, 0, v.sweepRejected, "sweep must skip active client key")
+	require.True(t, v.logReject)
+	require.Equal(t, pendingBefore, v.rejected)
 	require.Equal(t, 0, rejectLinesPending(rl, "a"))
 
 	// Advance past IdleTTL (10m) and let peer hit again: idle bucket "a" is reclaimed.
 	now = now.Add(11 * time.Minute)
 	v = rl.take(peer)
 	require.True(t, v.allowed)
+	require.Equal(t, 0, v.sweepRejected)
 	require.Equal(t, 0, v.evictedRejected)
 	require.Equal(t, 1, rl.size(), "idle bucket should be deleted after IdleTTL even when shard is not full")
+}
+
+func TestSearchHandler_ExposesRateLimitHeadersOnErrorsAndOptions(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	m := NewMockDocsService(ctrl)
+	m.EXPECT().GetDocsIndex().Return(nil, errors.New("upstream down")).Times(1)
+
+	h := newSearchHandler(m, quietLogger)
+	cases := []struct {
+		name       string
+		method     string
+		target     string
+		wantStatus int
+	}{
+		{"bad request 400", http.MethodGet, "/v1/search", http.StatusBadRequest},
+		{"method not allowed 405", http.MethodPost, "/v1/search?q=droplets", http.StatusMethodNotAllowed},
+		{"service unavailable 503", http.MethodGet, "/v1/search?q=droplets", http.StatusServiceUnavailable},
+		{"cors preflight OPTIONS", http.MethodOptions, "/v1/search?q=droplets", http.StatusNoContent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, exposedSearchHeaders, rec.Header().Get("Access-Control-Expose-Headers"))
+		})
+	}
 }
 
 func rejectLinesPending(rl *rateLimiter, key string) int {
